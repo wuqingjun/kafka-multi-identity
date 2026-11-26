@@ -50,6 +50,46 @@ Notice of changes (Apache License 2.0, section 4(b)), relative to Apache Kafka `
 - **New (tests):** tests for each of the above, incl. `AclAuthorizerMultiIdentityTest` and
   `MultiIdentityQuotaCallbackManagerTest` (Kafka's `ClientQuotaManager` with the callback), `OsCertStoreSslEngineFactoryTest`.
 
+## Soak test (7-day bake)
+
+The fork was run under continuous load with automated fault injection for a week (**2026-11-19 → 2026-11-26**) to
+validate the added security features in operation, not just in unit tests.
+
+**Setup.** A 5-broker ZooKeeper cluster with the [Cruise Control fork](https://github.com/wuqingjun/cruise-control)
+(ACL + quota sync), each broker using the OS certificate store. Continuous workload: mTLS and SAML (OAUTHBEARER)
+producers/consumers at ~100 msg/s each, a claim-throttled identity, and a client that pins the root-CA SHA-256
+thumbprint. An independent checker ran every 5 minutes (~1,650 runs); failures were captured as incident folders.
+
+**Faults injected and survived (all auto-recovered, no data loss):**
+
+- **Certificate rotation / renewal** — multi-CA root rotations and per-broker certificate renewals via a
+  restart-and-verify procedure with automatic rollback; each broker switched and re-verified in ~65 s.
+- **Chaos** — 8 rolling restarts, a `kill -9` of a broker, daily full-fleet workload reconnects.
+- **Config tampering** — 30 ACL-drift and 15 quota-drift injections written directly into ZooKeeper, each detected and
+  repaired by Cruise Control; 8 too-open-permission trust files, each refused (last-good store retained).
+- **Identity windows** — a partner CA added/removed on a timer; accepted only inside the window.
+
+No persistent outage, no data loss, no under-replication beyond brief restart re-sync, and no file-descriptor or memory
+leak; no open incidents at the end.
+
+**Issues found (F1–F12).** The soak surfaced 12 issues; **three became fixes to this fork**, and two more to the
+Cruise Control fork.
+
+| # | Issue | Resolution |
+|---|---|---|
+| F1 | Quota barely throttled — quotas are per-broker, traffic split across partitions | single-partition test topic (documents a production gotcha) |
+| F2 | Producer dropped records under throttling (oversized buffer) | small buffer → backpressure |
+| F3 | Certificate changes not seen by live connections (TLS validates only at handshake) | restart-and-verify procedure with rollback |
+| F4 | ~1 failed auth/min/broker — Cruise Control `root_ca` probe aborted its TLS handshake | **CC fix** (probe completes the handshake) |
+| F5 | Negative test: a broker with a cert from an untrusted root | correctly rejected by all peers; broker refused to start |
+| F6 | SAML clients periodically used expired tokens (configured lifetime > real remaining validity) | **fork fix:** `SamlFileLoginCallbackHandler` reads the token's real `NotOnOrAfter` |
+| F7 | Consumer alive but not consuming for hours (hung in `KafkaConsumer.close()` after a fatal auth error) | checker watchdog kills + restarts |
+| F8 | Quota drift not repaired — an invalid deployed file silently disabled drift repair | format fixed; **CC fix:** keep alerting on drift while the deployed file is invalid |
+| F9 | A certificate rollback was a false positive (log filter misread stack-trace lines) | timestamp handling fixed |
+| F10 | Full root-CA rotation under load | all 5 brokers switched + verified in ~65 s each |
+| F11 | Disk-growth characterization (~35 GB steady state at 24 h retention) | checker disk thresholds |
+| F12 | **Java client never recovered after system sleep / VM pause** — refresh timer uses the monotonic clock (doesn't advance during suspend) and a failed re-auth doesn't trigger an early refresh; **also present in upstream Kafka trunk, no JIRA** | **fork fix:** wall-clock-aware refresh wait; plus a backport of **KAFKA-20253** (consumer CPU spin after failed re-authentication) |
+
 ---
 
 Apache Kafka
